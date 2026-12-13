@@ -375,6 +375,10 @@ pub(crate) struct DockSpecs {
     side_labels: Vec<String>,
     /// The Comments panel's comment count, with a document open.
     comments: Option<usize>,
+    /// Document totals shown alongside their inspector titles.
+    pages: Option<usize>,
+    attachments: Option<usize>,
+    signed: Option<usize>,
     /// The Comments panel's reply count caption, when the document has replies.
     replies: Option<String>,
     /// The Tools panel's heading: the tool's name, All tools or Calculation order.
@@ -394,7 +398,8 @@ pub(crate) struct DockSpecs {
 impl DockSpecs {
     /// The specs' inputs as `app` stands.
     fn of(app: &PdfCraftApp) -> Self {
-        let info = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|doc| &doc.info);
+        let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
+        let info = doc.map(|doc| &doc.info);
         let replies = info.map(crate::comments_panel::reply_count).filter(|replies| *replies > 0);
         let calc_order = app.left == LeftPanel::CalculationOrder;
         let tools_title = if calc_order {
@@ -409,6 +414,9 @@ impl DockSpecs {
         DockSpecs {
             side_labels: SIDE.into_iter().filter_map(PanelId::side).map(side_label).collect(),
             comments: info.map(crate::comments_panel::count),
+            pages: info.map(|info| info.pages.len()),
+            attachments: info.map(|info| info.attachments.len()),
+            signed: doc.map(|doc| doc.signatures.iter().filter(|signature| signature.signed).count()),
             replies: replies.map(|replies| crate::i18n::trn(crate::i18n::current(), replies as u64, "{n} reply", "{n} replies")),
             tools_title: tools_title.to_owned(),
             tools_footer: !calc_order && super::tools::has_footer(app),
@@ -440,13 +448,20 @@ impl PanelSpecs<PanelId> for DockSpecs {
                 let label = SIDE.iter().position(|p| p == side).and_then(|i| self.side_labels.get(i)).cloned().unwrap_or_default();
                 let icon = side.side().map_or("", side_icon);
                 let mut spec = PanelSpec::new(label).icon(IconSpec::svg(IconId::new(icon))).command(command);
-                if *side == PanelId::Comments {
-                    if let Some(count) = self.comments {
-                        spec = spec.count(count);
-                    }
-                    if let Some(replies) = &self.replies {
-                        spec = spec.caption(replies.clone());
-                    }
+                let count = match side {
+                    PanelId::Comments => self.comments,
+                    PanelId::Pages => self.pages,
+                    PanelId::Attachments => self.attachments,
+                    PanelId::Signatures => self.signed,
+                    _ => None,
+                };
+                if let Some(count) = count {
+                    spec = spec.count(count);
+                }
+                if *side == PanelId::Comments
+                    && let Some(replies) = &self.replies
+                {
+                    spec = spec.caption(replies.clone());
                 }
                 spec
             }
@@ -546,6 +561,9 @@ impl DockPanels<PanelId> for Panels<'_> {
                     IconButton::command(IconSpec::svg(IconId::new("maximize_2")), CommandRef::new("tools.expand"))
                         .label(crate::commands::control_label("tools.expand"))
                         .show(ui);
+                }
+                if self.app.left == LeftPanel::Tool("edit") && !crate::organize_panel::showing(self.app) {
+                    IconButton::command(IconId::new("settings"), "app.preferences").show(ui);
                 }
             }
             PanelId::Bookmarks => super::bookmarks::header(self.app, ui),
@@ -724,6 +742,7 @@ pub fn state(app: &PdfCraftApp) -> Value {
         "tools_side": edge_name(edge_of(&app.dock, PanelId::Tools)),
         "tools_open": app.dock.layout().contains(&PanelId::Tools),
         "rail_side": edge_name(Some(rail_edge(app.rail_side))),
+        "rail_controls": if app.rail_controls_top { "top" } else { "rail" },
         "side_open": side.is_some(),
         "side_panel": side.and_then(PanelId::side).map(|r| format!("{r:?}")),
     })
@@ -823,7 +842,8 @@ fn edge_param(value: &str, key: &str) -> Result<DockEdge, String> {
     }
 }
 
-/// `ui.panel {panel, open?, edge?}`, `ui.panel {rail_side}` and `ui.dock.reset` (`reset`).
+/// `ui.panel {panel, open?, edge?}`, `ui.panel {rail_side}`, `ui.panel {rail_controls: "rail" | "top"}` (the view
+/// controls in the rail or in a bar above the document) and `ui.dock.reset` (`reset`).
 ///
 /// A request is checked whole before anything changes. Panel sizes are not parameters: they are the dock's, set by
 /// dragging a divider or by `ui.dock.apply`.
@@ -845,8 +865,13 @@ pub fn command(app: &mut PdfCraftApp, reset: bool, params: &Value) -> Result<Val
             Some(if edge == DockEdge::Start { DockSide::Start } else { DockSide::End })
         }
     };
+    let controls = match params.get("rail_controls") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(place)) if place == "top" || place == "rail" => Some(place == "top"),
+        Some(_) => return Err("rail_controls must be \"rail\" or \"top\"".into()),
+    };
     let panel = match params.get("panel") {
-        None | Some(Value::Null) if rail.is_some() => None,
+        None | Some(Value::Null) if rail.is_some() || controls.is_some() => None,
         value => {
             let name = value.and_then(Value::as_str).ok_or("panel must be \"tools\", \"toolbar\", \"side\" or a side panel's name")?;
             Some(if name == "side" {
@@ -874,6 +899,9 @@ pub fn command(app: &mut PdfCraftApp, reset: bool, params: &Value) -> Result<Val
     }
     if let Some(side) = rail {
         set_rail_side(app, side)?;
+    }
+    if let Some(top) = controls {
+        app.set_live_rail_controls_top(top);
     }
     Ok(json!({ "side_panels": state(app) }))
 }
